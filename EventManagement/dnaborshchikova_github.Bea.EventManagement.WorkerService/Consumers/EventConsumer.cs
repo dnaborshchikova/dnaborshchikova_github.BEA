@@ -39,7 +39,7 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
                 await TryProccessMessage(channel, eventArgs);
             };
 
-            await channel.BasicConsumeAsync(queue: "send-events", autoAck: false, consumer: consumer);
+            await channel.BasicConsumeAsync(RabbitMqConstants.EventsQueue, autoAck: false, consumer);
             _logger.LogInformation("RabbitMQ consumer started.");
             await Task.Delay(Timeout.Infinite, token);
         }
