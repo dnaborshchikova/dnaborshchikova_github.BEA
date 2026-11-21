@@ -7,7 +7,7 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.RabbitMq
         public async Task CreateQueueAsync(IChannel channel)
         {
             await channel.ExchangeDeclareAsync(
-                RabbitMqConstants.DeadLetterExchange,
+                RabbitMqConstants.EventsExchange,
                 type: ExchangeType.Direct,
                 durable: true,
                 autoDelete: false);
@@ -20,12 +20,12 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.RabbitMq
 
             await channel.QueueBindAsync(
                 RabbitMqConstants.DeadLetterQueue,
-                RabbitMqConstants.DeadLetterExchange,
+                RabbitMqConstants.EventsExchange,
                 RabbitMqConstants.EventsRoutingKey);
 
             var queueArgs = new Dictionary<string, object?>
             {
-                ["x-dead-letter-exchange"] = RabbitMqConstants.DeadLetterExchange
+                ["x-dead-letter-exchange"] = RabbitMqConstants.EventsExchange,
             };
 
             await channel.QueueDeclareAsync(
@@ -34,6 +34,23 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.RabbitMq
                 exclusive: false,
                 autoDelete: false,
                 arguments: queueArgs);
+
+            // Retry Queue
+            var retryQueueArgs = new Dictionary<string, object?>
+            {
+                ["x-message-ttl"] = RabbitMqConstants.RetryDelayMilliseconds,
+                ["x-dead-letter-exchange"] = RabbitMqConstants.EventsExchange,
+                ["x-dead-letter-routing-key"] = RabbitMqConstants.RetryRoutingKey
+            };
+
+            await channel.QueueDeclareAsync(RabbitMqConstants.EventsRetryQueue
+                , durable: true, exclusive: false, autoDelete: false, arguments: retryQueueArgs);
+
+            // Маршрут возврата из Retry Queue в основную очередь
+            await channel.QueueBindAsync(
+                RabbitMqConstants.EventsQueue,
+                RabbitMqConstants.EventsExchange,
+                RabbitMqConstants.RetryRoutingKey);
         }
     }
 }

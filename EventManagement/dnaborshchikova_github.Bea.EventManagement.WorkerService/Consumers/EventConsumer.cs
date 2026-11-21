@@ -91,8 +91,8 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
         {
             var properties = GetRetryMessageProperties(eventArgs, retryCount);
 
-            await channel.BasicPublishAsync(exchange: string.Empty, RabbitMqConstants.EventsRoutingKey, mandatory: true
-                , properties, eventArgs.Body.ToArray());
+            await channel.BasicPublishAsync(exchange: string.Empty, routingKey: RabbitMqConstants.EventsRetryQueue
+                , mandatory: true, basicProperties: properties, body: eventArgs.Body.ToArray());
 
             await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false);
         }
