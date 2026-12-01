@@ -40,8 +40,7 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Services
                     await channel.BasicAckAsync(message.DeliveryTag, multiple: false, cancellationToken);
 
                     processedCount++;
-                    _logger.LogInformation("Message successfully reprocessed. MessageId={MessageId}",
-                        properties.MessageId);
+                    _logger.LogInformation("Message successfully reprocessed. MessageId={MessageId}", properties.MessageId);
                 }
                 catch (Exception ex)
                 {

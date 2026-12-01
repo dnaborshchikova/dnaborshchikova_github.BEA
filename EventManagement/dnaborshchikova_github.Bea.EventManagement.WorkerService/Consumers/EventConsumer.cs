@@ -46,6 +46,8 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
 
         private async Task TryProccessMessage(IChannel channel, BasicDeliverEventArgs eventArgs)
         {
+            Guid? eventId = null;
+
             try
             {
                 var message = Encoding.UTF8.GetString(eventArgs.Body.ToArray());
@@ -54,40 +56,47 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
                 using var scope = _serviceScopeFactory.CreateScope();
                 var cashRegisterEventMapper = scope.ServiceProvider.GetRequiredService<ICashRegisterEventMapper>();
                 var cashRegisterEvent = cashRegisterEventMapper.ToDomain(cashRegisterEventDto);
+                eventId = cashRegisterEvent.Id;
+
+                var retryCount = GetRetryCount(eventArgs);
+                _logger.LogInformation("Message received. EventId={EventId}, RetryCount={RetryCount}, DeliveryTag={DeliveryTag}"
+                    , eventId, retryCount, eventArgs.DeliveryTag);
 
                 var eventService = scope.ServiceProvider.GetRequiredService<IEventService>();
                 //throw new Exception("TEST RETRY"); //TODO: удалить, оставлено для тестирования DLQ
 
                 await eventService.SaveEventAsync(cashRegisterEvent);
-                _logger.LogInformation("Event saved successfully. Id={Id}", cashRegisterEvent.Id);
+                _logger.LogInformation("Event saved successfully. EventId={EventId}", eventId);
 
                 await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false);
-                _logger.LogInformation("RabbitMQ message acknowledged. Id={Id}", cashRegisterEvent.Id);
             }
             catch (DuplicateEventException ex)
             {
-                _logger.LogInformation("Event is already been added. Id={Id}", ex.EventId);
+                _logger.LogInformation("Event is already been added. EventId={EventId}", ex.EventId);
                 await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false);
             }
             catch (Exception ex)
             {
                 var retryCount = GetRetryCount(eventArgs);
-                _logger.LogError(ex, "Failed to process message. Retry attempt: {RetryCount}/{MaxRetryCount}. {Exception}"
-                    , retryCount, RabbitMqConstants.MaxRetryCount, ex.ToString());
+                _logger.LogError(ex, "Failed to process message. EventId={EventId}, Retry attempt: {RetryCount}/{MaxRetryCount}"
+                    , eventId, retryCount, RabbitMqConstants.MaxRetryCount);
 
                 if (retryCount < RabbitMqConstants.MaxRetryCount)
                 {
-                    await RetryMessageAsync(channel, eventArgs, retryCount + 1);
+                    await RetryMessageAsync(channel, eventArgs, retryCount + 1, eventId);
                 }
                 else
                 {
-                    _logger.LogError("Max retry count reached. Sending message to DLQ.");
+                    _logger.LogError("Max retry count reached. Sending message to DLQ. MessageId={MessageId}"
+                        , eventId);
+
                     await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false);
                 }
             }
         }
 
-        private async Task RetryMessageAsync(IChannel channel, BasicDeliverEventArgs eventArgs, int retryCount)
+        private async Task RetryMessageAsync(IChannel channel, BasicDeliverEventArgs eventArgs
+            , int retryCount, Guid? eventId)
         {
             var properties = GetRetryMessageProperties(eventArgs, retryCount);
 
@@ -95,6 +104,9 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
                 , mandatory: true, basicProperties: properties, body: eventArgs.Body.ToArray());
 
             await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false);
+
+            _logger.LogInformation("Message sent to retry queue. EventId={EventId}, RetryCount={RetryCount}"
+                , eventId, retryCount);
         }
 
         private BasicProperties GetRetryMessageProperties(BasicDeliverEventArgs eventArgs, int retryCount)
