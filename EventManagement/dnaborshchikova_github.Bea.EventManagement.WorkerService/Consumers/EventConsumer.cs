@@ -4,7 +4,6 @@ using dnaborshchikova_github.Bea.EventManagement.Core.Services;
 using dnaborshchikova_github.Bea.EventManagement.WorkerService.RabbitMq;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
-using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 
@@ -16,7 +15,6 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
         private readonly IServiceScopeFactory _serviceScopeFactory;
         private readonly ILogger<EventConsumer> _logger;
         private readonly RabbitMqQueueInitializer _rabbitMqQueueInitializer;
-        private readonly ConcurrentDictionary<ulong, Task> _processingTasks = new();
 
         public EventConsumer(IConnection connection, IServiceScopeFactory serviceScopeFactory
             , ILogger<EventConsumer> logger, RabbitMqQueueInitializer rabbitMqQueueInitializer)
@@ -31,6 +29,7 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
         {
             IChannel? channel = null;
             string? consumerTag = null;
+            var consumerUnregistered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             try
             {
                 var channelOptions = new CreateChannelOptions(publisherConfirmationsEnabled: true
@@ -40,19 +39,16 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
                 await _rabbitMqQueueInitializer.CreateQueueAsync(channel);
 
                 var consumer = new AsyncEventingBasicConsumer(channel);
+
+                consumer.UnregisteredAsync += (_, _) =>
+                {
+                    consumerUnregistered.TrySetResult(true);
+                    return Task.CompletedTask;
+                };
+
                 consumer.ReceivedAsync += async (_, eventArgs) =>
                 {
-                    var processingTask = TryProccessMessage(channel, eventArgs);
-                    _processingTasks.TryAdd(eventArgs.DeliveryTag, processingTask);
-
-                    try
-                    {
-                        await processingTask;
-                    }
-                    finally
-                    {
-                        _processingTasks.TryRemove(eventArgs.DeliveryTag, out Task? removedTask);
-                    }
+                    await TryProccessMessage(channel, eventArgs);
                 };
 
                 consumerTag = await channel.BasicConsumeAsync(RabbitMqConstants.EventsQueue, autoAck: false, consumer);
@@ -77,10 +73,12 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
                         if (channel.IsOpen && consumerTag != null)
                         {
                             await channel.BasicCancelAsync(consumerTag);
-                            _logger.LogInformation("Consumer subscription cancelled.");
-                        }
 
-                        await WaitForProcessingMessagesAsync();
+                            await consumerUnregistered.Task;
+
+                            _logger.LogInformation(
+                                "Consumer stopped. All pending deliveries processed.");
+                        }
                     }
                     finally
                     {
@@ -90,9 +88,9 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
                         }
                     }
                 }
-            }
 
-            _logger.LogInformation("RabbitMQ consumer stopped.");
+                _logger.LogInformation("RabbitMQ consumer stopped.");
+            }
         }
 
         private async Task TryProccessMessage(IChannel channel, BasicDeliverEventArgs eventArgs)
@@ -144,17 +142,6 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
                     await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false);
                 }
             }
-        }
-
-        private async Task WaitForProcessingMessagesAsync()
-        {
-            while (!_processingTasks.IsEmpty)
-            {
-                var processingTasks = _processingTasks.Values.ToArray();
-                await Task.WhenAll(processingTasks);
-            }
-
-            _logger.LogInformation("All messages processed.");
         }
 
         private async Task RetryMessageAsync(IChannel channel, BasicDeliverEventArgs eventArgs

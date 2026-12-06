@@ -60,8 +60,15 @@ builder.Services.AddSingleton<IConnection>((sp =>
         Password = rabbitConfig["Password"]
     };
 
+    factory.ConsumerDispatchConcurrency = 1;
+
     return factory.CreateConnectionAsync().GetAwaiter().GetResult();
 }));
+
+builder.Services.Configure<HostOptions>(options =>
+{
+    options.ShutdownTimeout = TimeSpan.FromSeconds(30);
+});
 
 Log.Logger = new LoggerConfiguration()
     .ReadFrom.Configuration(config)
