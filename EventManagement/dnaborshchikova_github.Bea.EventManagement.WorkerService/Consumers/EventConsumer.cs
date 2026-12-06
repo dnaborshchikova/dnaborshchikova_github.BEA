@@ -4,6 +4,7 @@ using dnaborshchikova_github.Bea.EventManagement.Core.Services;
 using dnaborshchikova_github.Bea.EventManagement.WorkerService.RabbitMq;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 
@@ -15,6 +16,7 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
         private readonly IServiceScopeFactory _serviceScopeFactory;
         private readonly ILogger<EventConsumer> _logger;
         private readonly RabbitMqQueueInitializer _rabbitMqQueueInitializer;
+        private readonly ConcurrentDictionary<ulong, Task> _processingTasks = new();
 
         public EventConsumer(IConnection connection, IServiceScopeFactory serviceScopeFactory
             , ILogger<EventConsumer> logger, RabbitMqQueueInitializer rabbitMqQueueInitializer)
@@ -27,21 +29,70 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
 
         public async Task StartAsync(CancellationToken token)
         {
-            var channelOptions = new CreateChannelOptions(publisherConfirmationsEnabled: true
-                , publisherConfirmationTrackingEnabled: true);
-            var channel = await _connection.CreateChannelAsync(channelOptions, token);
-
-            await _rabbitMqQueueInitializer.CreateQueueAsync(channel);
-
-            var consumer = new AsyncEventingBasicConsumer(channel);
-            consumer.ReceivedAsync += async (_, eventArgs) =>
+            IChannel? channel = null;
+            string? consumerTag = null;
+            try
             {
-                await TryProccessMessage(channel, eventArgs);
-            };
+                var channelOptions = new CreateChannelOptions(publisherConfirmationsEnabled: true
+                    , publisherConfirmationTrackingEnabled: true);
+                channel = await _connection.CreateChannelAsync(channelOptions, token);
 
-            await channel.BasicConsumeAsync(RabbitMqConstants.EventsQueue, autoAck: false, consumer);
-            _logger.LogInformation("RabbitMQ consumer started.");
-            await Task.Delay(Timeout.Infinite, token);
+                await _rabbitMqQueueInitializer.CreateQueueAsync(channel);
+
+                var consumer = new AsyncEventingBasicConsumer(channel);
+                consumer.ReceivedAsync += async (_, eventArgs) =>
+                {
+                    var processingTask = TryProccessMessage(channel, eventArgs);
+                    _processingTasks.TryAdd(eventArgs.DeliveryTag, processingTask);
+
+                    try
+                    {
+                        await processingTask;
+                    }
+                    finally
+                    {
+                        _processingTasks.TryRemove(eventArgs.DeliveryTag, out Task? removedTask);
+                    }
+                };
+
+                consumerTag = await channel.BasicConsumeAsync(RabbitMqConstants.EventsQueue, autoAck: false, consumer);
+                _logger.LogInformation("RabbitMQ consumer started.");
+                await Task.Delay(Timeout.Infinite, token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                _logger.LogInformation("RabbitMQ consumer stopping...");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unexpected error in RabbitMQ consumer.");
+                throw;
+            }
+            finally
+            {
+                if (channel != null)
+                {
+                    try
+                    {
+                        if (channel.IsOpen && consumerTag != null)
+                        {
+                            await channel.BasicCancelAsync(consumerTag);
+                            _logger.LogInformation("Consumer subscription cancelled.");
+                        }
+
+                        await WaitForProcessingMessagesAsync();
+                    }
+                    finally
+                    {
+                        if (channel.IsOpen)
+                        {
+                            await channel.CloseAsync();
+                        }
+                    }
+                }
+            }
+
+            _logger.LogInformation("RabbitMQ consumer stopped.");
         }
 
         private async Task TryProccessMessage(IChannel channel, BasicDeliverEventArgs eventArgs)
@@ -93,6 +144,17 @@ namespace dnaborshchikova_github.Bea.EventManagement.WorkerService.Consumers
                     await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false);
                 }
             }
+        }
+
+        private async Task WaitForProcessingMessagesAsync()
+        {
+            while (!_processingTasks.IsEmpty)
+            {
+                var processingTasks = _processingTasks.Values.ToArray();
+                await Task.WhenAll(processingTasks);
+            }
+
+            _logger.LogInformation("All messages processed.");
         }
 
         private async Task RetryMessageAsync(IChannel channel, BasicDeliverEventArgs eventArgs
